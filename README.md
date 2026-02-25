@@ -29,10 +29,10 @@ Codebase for simulating superconducting qubit readout calibration and benchmarki
 
 ### Experiments / Runners
 
-- `exp01_f5_vs_a1_langgraph_openai_single_agent.py`: compare fixed frequency-sweep baselines vs. A1 under noise; exports CSV summaries.
-- `exp02_budget_sweep_f5_vs_a1.py`: sweep the point budget (fixed noise); compares baselines vs. a budget-aware A1; exports CSV + figures.
-- `exp04_p2_p3_baselines_vs_A2_power_agent.py`: compare power-selection baselines (P2/P3) vs. A2 under noise; exports JSON + figures.
-- `exp06_finally.py`: end-to-end pipeline (A1 -> A2) plus no-agent baselines; exports metric matrices to CSV.
+- `f5_vs_a1_langgraph_openai_single_agent.py`: compare fixed frequency-sweep baselines vs. A1 under noise; exports CSV summaries.
+- `budget_sweep_f5_vs_a1.py`: sweep the point budget (fixed noise); compares baselines vs. a budget-aware A1; exports CSV + figures.
+- `p2_p3_baselines_vs_A2_power_agent.py`: compare power-selection baselines (P2/P3) vs. A2 under noise; exports JSON + figures.
+- `finally.py`: end-to-end pipeline (A1 -> A2) plus no-agent baselines; exports metric matrices to CSV.
 - `split_data.py`: randomly copy a subset of `*.json` samples into another folder (quick experiments).
 - `offset_MHZ.py`: standalone helper to compute a (theory + random jitter) offset from a single chip JSON.
 
