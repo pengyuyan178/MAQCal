@@ -1,47 +1,202 @@
 # MAQCal
 
-Codebase for simulating superconducting qubit readout calibration and benchmarking different calibration strategies (fixed baselines vs. agent-driven planning).
+This repository contains code for simulating superconducting qubit readout calibration measurements and benchmarking different calibration strategies.
 
-## Code Map
+## What This Code Does
 
-### Core Packages
+At a high level, the repo provides:
+
+- A lightweight device model (`physics/`) with baseline VNA response and structured measurement noise.
+- Synthetic calibration measurement generators (`scan/`) such as S21 vs frequency, S21 vs power, bias sweeps, IQ sampling, and Rabi.
+- Baseline (non-agent) calibration strategies for readout frequency (F*) and readout power (P*).
+- Agent-style planners (A1/A2) implemented with LangGraph. The agents iteratively propose the next sweep parameters based on observable feedback.
+- Optional retrieval-based prior ("RAG") for cavity frequency offset prediction using a persisted local Chroma vector store.
+
+## Repository Layout (Code Map)
+
+### Core Simulation
 
 - `physics/`
-  - `physics/device.py`: `QubitCavityCoupledDevice` model, baseline response, structured noise injection, and helper conversions.
+- `physics/device.py`
+  - `QubitCavityCoupledDevice`: minimal qubit+cavity model wrapper with baseline parameters and noise parameters.
+  - `_create_baseline(...)`: complex baseline response (cable delay + slow amplitude drift).
+  - `_add_structured_noise(...)`: structured noise models. Notably, for `noise_type in {"iq_chain","chain","realistic_chain"}`, complex I/Q noise is injected and the function returns complex S21 (required by circle-fit baselines).
+  - `epsilon_from_dbm(...)`: helper to convert input power (dBm) to drive amplitude.
+
 - `scan/`
-  - `scan/frequency.py`: S21 vs. frequency simulation (`calculate_S21_frequency`) and spectroscopy utilities.
-  - `scan/power.py`: complex S21 matrix vs. power and frequency (`calculate_S21_power`).
-  - `scan/bias.py`: Z-bias sweeps and transmon frequency models (slow Z / zpa), with optional self-consistent chi.
-  - `scan/IQ.py`: IQ sampling, circle-based state discrimination, and P1 estimation utilities.
-  - `scan/rabi.py`: Rabi oscillation simulation and damped-fit helpers.
+- `scan/frequency.py`
+  - `calculate_S21_frequency(...)`: notch-type S21(f) sweep (analytic or QuTiP), with baseline and noise.
+  - Spectroscopy utilities (`simulate_single_qubit_spectroscopy(...)` and multilevel variants).
+  - Note: this module imports `qiskit_dynamics` at import time.
+
+- `scan/power.py`
+  - `calculate_S21_power(...)`: complex S21(P,f) matrix (analytic self-consistent chi saturation or QuTiP), returns I/Q matrices plus derived abs/phase.
+
+- `scan/bias.py`
+  - Slow-Z and ZPA sweeps to generate 2D |S21| maps.
+  - Transmon frequency models using Mathieu functions when available (falls back to an approximation if SciPy special functions are missing).
+
+- `scan/IQ.py`
+  - IQ readout sampling utilities: build an IQ sampler from the notch readout model and estimate P1 from IQ clouds using a circle/threshold rule.
+
+- `scan/rabi.py`
+  - Rabi oscillation simulation and damped-oscillation fitting.
 
 ### Baselines (Non-Agent)
 
-- `frequency_baseline.py`: readout frequency selection baselines (F1/F4/F5/F6).
-- `power_baseline.py`: readout power selection baselines (P2 fit-driven selection + P3 elbow/tradeoff).
+- `frequency_baseline.py` (F*)
+  - `baseline_f1_pick_readout_frequency(...)`: single sweep + extremum pick (dip/peak).
+  - `baseline_f4_pick_readout_frequency(...)`: Lorentzian dip fit in a local window (requires SciPy curve fitting).
+  - `baseline_f5_circlefit_pick_readout_frequency(...)`: complex circle fit + max |dtheta/df| pick (requires complex S21).
+  - `baseline_f6_coarse_to_fine_pick_readout_frequency(...)`: coarse-to-fine two-stage sweep under a point budget.
 
-### RAG Utilities (Optional Prior)
+- `power_baseline.py` (P*)
+  - `baseline_p2_pick_readout_power_fitdriven(...)`: fit-driven + plateau-aware power selection; supports `selection={"plateau","pareto","weighted"}`.
+  - `baseline_p3_pick_readout_power_elbow(...)`: elbow/trade-off rule on gain vs cost proxies.
 
-- `RAG_data.py`: generate empirical offset records from raw chip JSONs.
-- `RAG_build.py`: build/load a persisted Chroma DB in `chip_vecdb/` and run weighted-kNN offset prediction.
-- `chip_vecdb/`: persisted Chroma DB used by A1 when RAG is enabled.
-- `rag_vecdb/`: additional persisted DB directory (kept for compatibility/experiments).
+### Agent Runners (Entry Points)
 
-### Experiments / Runners
+The main runnable scripts in this snapshot are:
 
-- `f5_vs_a1_langgraph_openai_single_agent.py`: compare fixed frequency-sweep baselines vs. A1 under noise; exports CSV summaries.
-- `budget_sweep_f5_vs_a1.py`: sweep the point budget (fixed noise); compares baselines vs. a budget-aware A1; exports CSV + figures.
-- `p2_p3_baselines_vs_A2_power_agent.py`: compare power-selection baselines (P2/P3) vs. A2 under noise; exports JSON + figures.
-- `finally.py`: end-to-end pipeline (A1 -> A2) plus no-agent baselines; exports metric matrices to CSV.
-- `split_data.py`: randomly copy a subset of `*.json` samples into another folder (quick experiments).
-- `offset_MHZ.py`: standalone helper to compute a (theory + random jitter) offset from a single chip JSON.
+- `f5_vs_a1_langgraph_openai_single_agent.py`
+  - Frequency calibration benchmark under noise.
+  - Compares fixed F5 sweeps (multiple span/point presets) vs an iterative A1 agent that proposes `(center, span, num_points)`.
+  - Optionally injects a retrieval-based prior into the agent input when an existing vector DB is available.
+  - Output: CSV summaries under `result/`.
 
-## Inputs / Outputs (High Level)
+- `budget_sweep_f5_vs_a1.py`
+  - Point-budget sweep benchmark (frequency calibration).
+  - Baselines use the full budget in one sweep; A1 can iterate but must not exceed the global point budget.
+  - Output: one CSV + one figure per noise type under `result/`.
 
-- Inputs: chip JSON files expected to contain `resonators.readout.*`, `qubits.Q1.*`, and `meta.sample_id` with a token like `roL8p5mm` (used by offset-related logic).
-- Outputs: experiment scripts write to `result/`, `result_finally/`, and other experiment-specific folders (CSV/JSON + figures).
+- `p2_p3_baselines_vs_A2_power_agent.py`
+  - Power calibration benchmark.
+  - Compares multiple P2 baselines (different search grids) vs an iterative A2 agent that proposes the next `(power_min, power_max, power_step)`.
+  - Output: one JSON export + several figures.
 
-## Notes
+- `finally.py`
+  - End-to-end (frequency -> power -> final metric) runner with a multithreaded sweep.
+  - This file is best read as an integration template: in the current snapshot it references helper modules that are not present under the repository root.
 
-- Python 3.10+ recommended (PEP 604 type hints are used).
-- Agent scripts use `OPENAI_API_KEY` (and optionally `OPENAI_BASE_URL`). If not set, they fall back to heuristic planning.
+### Retrieval-Based Prior
+
+- `RAG_data.py`
+  - Prepares empirical offset records from chip JSON files.
+  - Important: as written, it uses hard-coded local paths and deletes successfully processed source JSON files (`src.unlink()`). Review and modify before use.
+
+- `RAG_build.py`
+  - Builds/updates a persisted Chroma vector DB (default: `./chip_vecdb`) from the JSON records generated by `RAG_data.py`.
+  - Retrieval/prediction uses similarity search + weighted kNN on numeric distance `(roL_mm, design_readout_f_GHz)`.
+
+- `chip_vecdb/`
+  - Persisted Chroma DB directory used by A1 when retrieval is enabled and credentials are configured.
+
+- `rag_vecdb/`
+  - Additional persisted DB directory kept for compatibility/experiments.
+
+### Small Utilities
+
+- `split_data.py`: copies a random subset of `*.json` from one folder to another.
+- `offset_MHZ.py`: helper to compute a theory-based cavity offset + uniform jitter from a single chip JSON.
+
+## Environment / Dependencies
+
+This snapshot does not include a pinned `requirements.txt`. Dependencies are therefore best viewed as feature-based:
+
+- Core numerics/plots: `python>=3.10`, `numpy`, `matplotlib`
+- Optional fitting: `scipy` (used by some baselines and fitting utilities)
+- Frequency/IQ/Rabi simulation utilities: `qiskit-dynamics`, `tqdm`
+- Optional QuTiP backend (only needed when `method="qutip"` is selected): `qutip`
+- Agent runners: `langgraph`, `langchain-core`, `langchain-openai`, `pydantic`
+- Retrieval prior: `chromadb`, `langchain-chroma` (plus embeddings via `langchain-openai`)
+
+Example installation (install only what you need):
+
+```bash
+python -m pip install -U numpy matplotlib scipy tqdm qiskit-dynamics
+python -m pip install -U langgraph langchain-core langchain-openai pydantic
+python -m pip install -U chromadb langchain-chroma
+```
+
+## Input Data
+
+Most scripts expect a folder of per-chip JSON files. Common required fields include:
+
+- `meta.sample_id` (or `meta.filename_base`) containing a token like `roL8p5mm`.
+- `resonators.readout.f_GHz` (design readout frequency).
+- `resonators.readout.kappa_over_2pi_Hz` (or `chip.readout_kappa_over_2pi_Hz`).
+- `qubits.Q1.chi_MHz`.
+- `qubits.Q1.f01_epr_GHz` (or `qubits.Q1.f01_transmon_GHz`).
+
+Some scripts also use optional fields when present:
+
+- Internal/external coupling split: `resonators.readout.kappa_i_over_2pi_Hz` and `resonators.readout.external.*`.
+- Coupling: `chip.g_over_2pi_MHz` (fallbacks exist).
+
+If a required key is missing, the corresponding script may raise a `KeyError`.
+
+## Running The Main Benchmarks
+
+### Exp01: Fixed F5 Baselines vs A1 (Frequency Selection)
+
+- Input directory: `./json/*.json` (see `data_dir` inside the script).
+- Run:
+
+```bash
+python f5_vs_a1_langgraph_openai_single_agent.py
+```
+
+- Outputs:
+  - `result/exp01_summary_mean_abs_error_{noise_type}.csv`
+
+Notes:
+
+- The script will build an A1 agent using `OPENAI_API_KEY` if available; otherwise it falls back to a heuristic planner.
+- Retrieval prior is attempted by loading an existing `chip_vecdb/` vector store; if missing or not configured, it is automatically disabled.
+
+### Exp02: Point-Budget Sweep (Baselines vs Budget-Aware A1)
+
+- Input directory: `./json/*.json`.
+- Run:
+
+```bash
+python budget_sweep_f5_vs_a1.py
+```
+
+- Common environment variables (see the script header for the full list):
+  - `EXP02_POINT_BUDGETS` (comma-separated budgets, e.g., `101,201,301`)
+  - `EXP02_NOISE_LEVEL` (fixed noise level)
+  - `EXP02_RAG_ENABLED` (set to `0` to disable retrieval)
+
+- Outputs:
+  - `result/exp02_budget_sweep_mean_abs_error_{noise_type}_nl{noise_level}.csv`
+  - `result/fig_exp02_mean_abs_error_over_chips_vs_budget_with_rag_{noise_type}_nl{noise_level}.png`
+
+### Exp04: P2 Baselines vs A2 (Power Selection)
+
+- Input directory: `./data/json/*.json` (see `data_dir` inside the script).
+- Run:
+
+```bash
+python p2_p3_baselines_vs_A2_power_agent.py
+```
+
+- Outputs:
+  - `result/exp04_p2_pareto_vs_A2_agent.json`
+  - `fig_exp04_p2_pareto_vs_A2_agent_failrate_over_ideal_vs_noise.png`
+  - `fig_exp04_p2_pareto_vs_A2_agent_mean_abs_freq_error_to_true_vs_noise.png`
+  - `fig_exp04_p2_pareto_vs_A2_agent_mean_over_ideal_db_vs_noise.png`
+
+## Retrieval Prior Workflow (Optional)
+
+If you want to build your own empirical prior DB:
+
+1) Use `RAG_data.py` to generate training records (offset and shifted frequency).
+2) Use `RAG_build.py` to ingest those records into a persisted local Chroma DB (default: `chip_vecdb/`).
+3) Exp01/Exp02 will load the existing DB and inject `rag_pred_shifted_readout_f_hz` into the agent input when available.
+
+## Notes On Stochasticity
+
+- Many scripts intentionally include randomness (structured measurement noise, uniform jitter in cavity offset, etc.).
+- Some seeds are derived from `meta.sample_id` via a stable hash, while other components use `seed=None` (non-deterministic across runs).
+- For deterministic reruns, review `device.noise_params["random_seed"]` and any offset/jitter seeds in the device builder utilities inside the experiment scripts.
